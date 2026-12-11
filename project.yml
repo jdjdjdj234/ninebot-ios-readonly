@@ -1,0 +1,53 @@
+name: NinebotReadOnly
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  NinebotReadOnly:
+    type: application
+    platform: iOS
+    sources:
+      - path: NinebotReadOnly
+    info:
+      path: NinebotReadOnly/Info.plist
+      properties:
+        CFBundleDisplayName: Ninebot只读
+        NSBluetoothAlwaysUsageDescription: 用于扫描并连接你的九号车辆蓝牙，只读读取车辆身份与日志。
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.ninebotreadonly
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
+  NinebotReadOnlyTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: NinebotReadOnlyTests
+    dependencies:
+      - target: NinebotReadOnly
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.ninebotreadonly.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  NinebotReadOnly:
+    build:
+      targets:
+        NinebotReadOnly: all
+        NinebotReadOnlyTests: [test]
+    test:
+      targets:
+        - NinebotReadOnlyTests
