@@ -1,0 +1,65 @@
+name: Build unsigned IPA
+
+# Builds the app on a macOS runner with code signing disabled, pseudo-signs
+# the executable with ldid (no entitlements; CoreBluetooth needs none), and
+# packages Payload/*.app into an unsigned .ipa for TrollStore / SideKite
+# sideloading. This workflow has not been run yet by the author; treat the
+# first run as a build check and fix any Xcode-version issues it reports.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen and ldid
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Compile app and unit tests (no signing)
+        run: |
+          xcodebuild build-for-testing \
+            -project NinebotReadOnly.xcodeproj \
+            -scheme NinebotReadOnly \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Release app (no signing)
+        run: |
+          xcodebuild build \
+            -project NinebotReadOnly.xcodeproj \
+            -scheme NinebotReadOnly \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Package unsigned IPA with ldid pseudo-signature
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/NinebotReadOnly.app"
+          test -d "$APP_PATH"
+          rm -rf Payload NinebotReadOnly-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          # Pseudo-sign (ad-hoc) so TrollStore can install it. No private
+          # entitlements are requested; Bluetooth uses only the
+          # NSBluetoothAlwaysUsageDescription usage string.
+          ldid -S "Payload/NinebotReadOnly.app/NinebotReadOnly"
+          zip -r NinebotReadOnly-unsigned.ipa Payload
+          ls -lh NinebotReadOnly-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NinebotReadOnly-unsigned-ipa
+          path: NinebotReadOnly-unsigned.ipa
+          if-no-files-found: error
