@@ -5,10 +5,10 @@ import XCTest
 /// plus OpenSSL AES-128-ECB, following the Encryption2 algorithm spec;
 /// the Android/Java source was not executed.
 final class Encryption2Tests: XCTestCase {
-    private let name = "TEST1234567890"
+    private let testName = "TEST1234567890"
 
     func testEncryptInitialPrecommVector() throws {
-        let encryption = try Encryption2(bluetoothName: name)
+        let encryption = try Encryption2(bluetoothName: testName)
         let plain = Data(hexString: "5AA5003E045B00")!
         let wire = try encryption.encryptInitial(plainFrame: plain)
         XCTAssertEqual(wire.hexString, "5AA500D6BC038F000062FF0000")
@@ -17,12 +17,12 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testEncryptFrameVectors() throws {
-        var encryption = try Encryption2(bluetoothName: name)
+        var encryption = try Encryption2(bluetoothName: testName)
         let password = Data((0x00..<0x10).map { UInt8($0) })
         let auth = Data((0x10..<0x20).map { UInt8($0) })
         try encryption.establish(password16: password, auth16: auth)
 
-        let plain = Data(hexString: "5AA50E3E045D00")! + Data(name.utf8)
+        let plain = Data(hexString: "5AA50E3E045D00")! + Data(testName.utf8)
         XCTAssertEqual(
             plain.hexString,
             "5AA50E3E045D005445535431323334353637383930"
@@ -42,12 +42,12 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testDecryptFrameRoundTripAndMac() throws {
-        var encryption = try Encryption2(bluetoothName: name)
+        var encryption = try Encryption2(bluetoothName: testName)
         let password = Data((0x00..<0x10).map { UInt8($0) })
         let auth = Data((0x10..<0x20).map { UInt8($0) })
         try encryption.establish(password16: password, auth16: auth)
 
-        let plain = Data(hexString: "5AA50E3E045D00")! + Data(name.utf8)
+        let plain = Data(hexString: "5AA50E3E045D00")! + Data(testName.utf8)
         let wire = try encryption.encryptFrame(counter: 2, plainFrame: plain)
         let decoded = try encryption.decryptFrame(encryptedFrame: wire)
         XCTAssertEqual(decoded.counter, 2)
@@ -81,7 +81,7 @@ final class Encryption2Tests: XCTestCase {
     }
 
     func testInvalidInputsThrow() throws {
-        var encryption = try Encryption2(bluetoothName: name)
+        var encryption = try Encryption2(bluetoothName: testName)
         XCTAssertThrowsError(
             try encryption.encryptInitial(plainFrame: Data([0x00, 0x01, 0x02]))
         )
