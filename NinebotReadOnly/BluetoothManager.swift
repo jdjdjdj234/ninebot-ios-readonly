@@ -1,3 +1,4 @@
+import Combine
 import CoreBluetooth
 import Foundation
 import Security
@@ -28,13 +29,78 @@ struct VehicleIdentity: Equatable {
     let serial: String
 }
 
-/// Read-only BLE client.
+/// BFG battery-metering module state (module 0x10).
+struct BfgState: Equatable {
+    var profile: UInt8
+    var soc: UInt8
+    var capacityMah: Int
+    var disVoltageConfig: Int?
+}
+
+/// BFG profile byte encoding: (capacity index << 4) | voltage code,
+/// voltage code 0=72V, 1=60V, 2=48V. Table transcribed from the
+/// MIT-licensed NinebotDebug-web bfg.ts (see NOTICE.md).
+enum BfgProfile {
+    static let capacityTableMah: [Int] = [
+        20000, 10500, 18000, 36000,
+        10500, 26000, 14000, 38000,
+        13000, 22000, 39000, 45000,
+        46000, 55000, 52000, 18000
+    ]
+
+    static func voltageCode(of profile: UInt8) -> Int {
+        Int(profile & 0x0F)
+    }
+
+    static func capacityIndex(of profile: UInt8) -> Int {
+        Int(profile >> 4)
+    }
+
+    static func voltageLabel(code: Int) -> String {
+        switch code {
+        case 0: return "72V"
+        case 1: return "60V"
+        case 2: return "48V"
+        default: return "未知电压码 \(code)"
+        }
+    }
+
+    static func capacityMah(index: Int, voltageCode: Int) -> Int? {
+        guard capacityTableMah.indices.contains(index), voltageCode <= 2 else {
+            return nil
+        }
+        // Firmware special case: index 5 at 48V means 24.5Ah.
+        if index == 5 && voltageCode == 2 { return 24500 }
+        return capacityTableMah[index]
+    }
+
+    static func capacityMah(of profile: UInt8) -> Int? {
+        capacityMah(index: capacityIndex(of: profile), voltageCode: voltageCode(of: profile))
+    }
+
+    static func encode(index: Int, voltageCode: Int) -> UInt8 {
+        UInt8(((index & 0x0F) << 4) | (voltageCode & 0x0F))
+    }
+
+    static func describe(_ profile: UInt8) -> String {
+        let hex = String(format: "0x%02X", profile)
+        let voltage = voltageLabel(code: voltageCode(of: profile))
+        if let mah = capacityMah(of: profile) {
+            return "\(hex)（\(voltage) · \(String(format: "%.1f", Double(mah) / 1000))Ah）"
+        }
+        return "\(hex)（\(voltage) · 容量档未知）"
+    }
+}
+
+/// BLE client: read-only identity/diagnostics plus BFG battery-capacity
+/// calibration.
 ///
 /// Scope is deliberately narrow: scan, connect, discover services,
 /// Encryption2 identity read (precomm), authentication with a saved key or
 /// a user-confirmed temporary pairing, standard Device Information reads,
-/// logging and disconnect. There is intentionally no firmware, IAP,
-/// register-write, speed, lighting or power control code in this target.
+/// BFG metering-module profile read/write (capacity calibration, UI
+/// confirmed), logging and disconnect. There is intentionally no firmware,
+/// IAP, speed, lighting or power control code in this target.
 final class BluetoothManager: NSObject, ObservableObject {
     enum ConnectionState: Equatable {
         case idle
@@ -56,6 +122,9 @@ final class BluetoothManager: NSObject, ObservableObject {
     @Published private(set) var logs: [String] = []
     @Published private(set) var connectedName: String?
     @Published private(set) var hasSavedKey = false
+    @Published private(set) var bfgState: BfgState?
+    @Published private(set) var originalBfgProfile: UInt8?
+    @Published private(set) var isBfgBusy = false
 
     var isScanning: Bool { connectionState == .scanning }
     var isAuthenticated: Bool { connectionState == .authenticated }
@@ -160,6 +229,8 @@ final class BluetoothManager: NSObject, ObservableObject {
         connectedName = name
         identity = nil
         deviceInformation.removeAll()
+        bfgState = nil
+        originalBfgProfile = nil
         hasSavedKey = KeychainStore.load(peripheralID: target.identifier, advertisedName: name) != nil
         target.delegate = self
         connectionState = .connecting
@@ -206,12 +277,12 @@ final class BluetoothManager: NSObject, ObservableObject {
         connectionState = .authenticating
         Task { @MainActor in
             do {
-                try establishSession(password: key, auth: identity.authParameter)
-                try await authenticate(serialBytes: identity.serialBytes)
-                connectionState = .authenticated
-                log("使用已保存密钥认证成功")
+                try self.establishSession(password: key, auth: identity.authParameter)
+                try await self.authenticate(serialBytes: identity.serialBytes)
+                self.connectionState = .authenticated
+                self.log("使用已保存密钥认证成功")
             } catch {
-                fail("认证失败：\(error.localizedDescription)")
+                self.fail("认证失败：\(error.localizedDescription)")
             }
         }
     }
@@ -227,24 +298,24 @@ final class BluetoothManager: NSObject, ObservableObject {
         connectionState = .authenticating
         Task { @MainActor in
             do {
-                let key = try await performPairing(identity: identity)
-                if let peripheral, let advertisedName {
+                let key = try await self.performPairing(identity: identity)
+                if let peripheral = self.peripheral, let advertisedName = self.advertisedName {
                     do {
                         try KeychainStore.save(
                             key: key,
                             peripheralID: peripheral.identifier,
                             advertisedName: advertisedName
                         )
-                        hasSavedKey = true
-                        log("配对密钥已保存到 Keychain")
+                        self.hasSavedKey = true
+                        self.log("配对密钥已保存到 Keychain")
                     } catch {
-                        log("配对密钥保存失败：\(error.localizedDescription)")
+                        self.log("配对密钥保存失败：\(error.localizedDescription)")
                     }
                 }
-                connectionState = .authenticated
-                log("临时配对及车辆认证成功")
+                self.connectionState = .authenticated
+                self.log("临时配对及车辆认证成功")
             } catch {
-                fail("配对失败：\(error.localizedDescription)")
+                self.fail("配对失败：\(error.localizedDescription)")
             }
         }
     }
@@ -258,6 +329,125 @@ final class BluetoothManager: NSObject, ObservableObject {
         if deviceInfoCharacteristics.isEmpty {
             log("该车辆没有暴露标准 Device Information 服务（180A）")
         }
+    }
+
+    // MARK: - BFG battery-capacity calibration
+
+    func readBfg() {
+        guard isAuthenticated else {
+            log("请先完成车辆认证，再读取电量校准状态")
+            return
+        }
+        guard !isBfgBusy else { return }
+        isBfgBusy = true
+        Task { @MainActor in
+            defer { self.isBfgBusy = false }
+            do {
+                let state = try await self.readBfgState()
+                self.bfgState = state
+                if self.originalBfgProfile == nil {
+                    self.originalBfgProfile = state.profile
+                }
+                self.log("BFG 读取：profile=\(BfgProfile.describe(state.profile)) SOC=\(state.soc)% 实测容量=\(state.capacityMah)mAh")
+            } catch {
+                self.log("BFG 读取失败：\(error.localizedDescription)（计量模块可能未通讯，20 故障时常见）")
+            }
+        }
+    }
+
+    /// Write a new BFG profile. The UI confirms with the user first.
+    /// Mirrors the web tool: send the write, wait, then verify by reading
+    /// back instead of trusting a write ACK.
+    func writeBfgProfile(_ value: UInt8) {
+        guard isAuthenticated else {
+            log("请先完成车辆认证，再写入电量校准档位")
+            return
+        }
+        guard !isBfgBusy else { return }
+        isBfgBusy = true
+        Task { @MainActor in
+            defer { self.isBfgBusy = false }
+            do {
+                if self.originalBfgProfile == nil {
+                    self.originalBfgProfile = self.bfgState?.profile
+                }
+                let before = self.bfgState.map { BfgProfile.describe($0.profile) } ?? "未知"
+                self.log("BFG 写入：\(before) → \(BfgProfile.describe(value))")
+                let plain = Data([0x5A, 0xA5, 0x01, 0x3E, 0x10, 0x02, 0x00, value])
+                try self.sendEncryptedNoWait(plain: plain)
+                try await Task.sleep(nanoseconds: 2_400_000_000)
+                let readback = try await self.readRegister(module: 0x10, index: 0x00, length: 1)
+                guard let actual = readback.first else {
+                    throw BleError.rejected("BFG 回读为空")
+                }
+                if var state = self.bfgState {
+                    state.profile = actual
+                    self.bfgState = state
+                }
+                if actual == value {
+                    self.log("BFG 写入成功，回读校验一致：\(BfgProfile.describe(actual))")
+                } else {
+                    self.log("BFG 回读不一致：目标 \(BfgProfile.describe(value))，实际 \(BfgProfile.describe(actual))，请勿重复写入，先截图日志")
+                }
+            } catch {
+                self.log("BFG 写入失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func restoreOriginalBfgProfile() {
+        guard let originalBfgProfile else {
+            log("尚无原始档位记录，请先读取")
+            return
+        }
+        log("恢复原始 BFG 档位 \(BfgProfile.describe(originalBfgProfile))")
+        writeBfgProfile(originalBfgProfile)
+    }
+
+    private func readBfgState() async throws -> BfgState {
+        let profile = try await readRegister(module: 0x10, index: 0x00, length: 1)
+        let soc = try await readRegister(module: 0x10, index: 0x02, length: 1)
+        let capacity = try await readRegister(module: 0x10, index: 0x1C, length: 2)
+        var disVoltageConfig: Int?
+        do {
+            let raw = try await readRegister(module: 0x01, index: 0x92, length: 2)
+            if raw.count >= 2 {
+                disVoltageConfig = Int(raw[0]) | (Int(raw[1]) << 8)
+            }
+        } catch {
+            log("DIS 0x92 电压配置读取失败：\(error.localizedDescription)")
+        }
+        return BfgState(
+            profile: profile.first ?? 0,
+            soc: soc.first ?? 0,
+            capacityMah: capacity.count >= 2
+                ? Int(capacity[0]) | (Int(capacity[1]) << 8)
+                : 0,
+            disVoltageConfig: disVoltageConfig
+        )
+    }
+
+    /// Register read: plain [5A A5 01 3E module 01 index length];
+    /// reply cmd 0x04 from the module, payload starting at byte 7.
+    /// A timeout here must not tear down the authenticated session —
+    /// an absent metering module (error 20) simply does not answer.
+    private func readRegister(module: UInt8, index: UInt8, length: Int) async throws -> Data {
+        let plain = Data([0x5A, 0xA5, 0x01, 0x3E, module, 0x01, index, UInt8(length)])
+        let frame = try await sendEncryptedAndWait(
+            plain: plain,
+            ignoreMacMismatch: false,
+            timeout: 4,
+            disconnectOnTimeout: false,
+            predicate: { frame in
+                frame.count >= 7 + length
+                    && frame[3] == module
+                    && frame[4] == 0x3E
+                    && frame[5] == 0x04
+                    && frame[6] == index
+            },
+            interim: nil
+        )
+        return frame.subdata(in: 7..<(7 + length))
     }
 
     // MARK: - Handshake steps
@@ -277,17 +467,17 @@ final class BluetoothManager: NSObject, ObservableObject {
         log("蓝牙通道已连接，正在识别车辆…")
         Task { @MainActor in
             do {
-                let identity = try await precomm()
+                let identity = try await self.precomm()
                 self.identity = identity
-                connectionState = .identityReady
-                log("车辆身份：SN=\(identity.serial)，车辆已保存密钥=\(identity.savedKeyOnVehicle ? "是" : "否")")
+                self.connectionState = .identityReady
+                self.log("车辆身份：SN=\(identity.serial)，车辆已保存密钥=\(identity.savedKeyOnVehicle ? "是" : "否")")
                 if let model = VehicleModelCatalog.displayName(forAdvertisedName: identity.serial) {
-                    log("车型表匹配：\(model)")
+                    self.log("车型表匹配：\(model)")
                 } else {
-                    log("车型表未匹配（F90M 不在上游车型表中属正常现象）")
+                    self.log("车型表未匹配（未知 SN 前缀，不影响连接与电量校准）")
                 }
             } catch {
-                fail("读取车辆身份失败：\(error.localizedDescription)")
+                self.fail("读取车辆身份失败：\(error.localizedDescription)")
             }
         }
     }
@@ -426,6 +616,7 @@ final class BluetoothManager: NSObject, ObservableObject {
         redactPlainLog: Bool = false,
         ignoreMacMismatch: Bool,
         timeout: TimeInterval,
+        disconnectOnTimeout: Bool = true,
         predicate: @escaping (Data) -> Bool,
         interim: ((Data) -> Void)?
     ) async throws -> Data {
@@ -443,6 +634,7 @@ final class BluetoothManager: NSObject, ObservableObject {
             initial: false,
             ignoreMacMismatch: ignoreMacMismatch,
             timeout: timeout,
+            disconnectOnTimeout: disconnectOnTimeout,
             predicate: predicate,
             interim: interim,
             send: { try self.writeWire(wire) }
@@ -474,6 +666,7 @@ final class BluetoothManager: NSObject, ObservableObject {
         initial: Bool,
         ignoreMacMismatch: Bool,
         timeout: TimeInterval,
+        disconnectOnTimeout: Bool = true,
         predicate: @escaping (Data) -> Bool,
         interim: ((Data) -> Void)?,
         send: () throws -> Void
@@ -494,7 +687,9 @@ final class BluetoothManager: NSObject, ObservableObject {
                 guard let self, self.pending === request else { return }
                 self.pending = nil
                 request.continuation.resume(throwing: BleError.timeout)
-                self.disconnectInternal(reason: "车辆响应超时，已断开连接", notify: true)
+                if disconnectOnTimeout {
+                    self.disconnectInternal(reason: "车辆响应超时，已断开连接", notify: true)
+                }
             }
             if let timeoutWork = request.timeoutWork {
                 DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
@@ -631,6 +826,9 @@ final class BluetoothManager: NSObject, ObservableObject {
         identity = nil
         connectedName = nil
         hasSavedKey = false
+        bfgState = nil
+        originalBfgProfile = nil
+        isBfgBusy = false
         if notify, let reason {
             connectionState = .disconnected(reason)
             log(reason)

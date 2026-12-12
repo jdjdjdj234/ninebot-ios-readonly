@@ -2,8 +2,9 @@ import Foundation
 
 /// Model lookup by the first four characters of the advertised name / SN.
 /// Table transcribed from the MIT-licensed NinebotDebug VehicleModelCatalog
-/// (see NOTICE.md). Note: F90M is not present in the upstream table, so an
-/// F90M may show as an unknown model; that does not block connection.
+/// (see NOTICE.md), plus F90M (SN prefix N9DF, confirmed on the owner's
+/// vehicle; DIS board). F90M support here is identification plus BFG
+/// battery-capacity calibration only — no firmware plan.
 enum VehicleModelCatalog {
     private static let table: [String: [String]] = [
         "2PDE": ["MzMIX 2025"],
@@ -24,7 +25,8 @@ enum VehicleModelCatalog {
         "3QDB": ["Fz5 110"],
         "4LDA": ["Mz3 30"],
         "4LDB": ["Mz3 30闪骑"],
-        "2HDC": ["N3 70c"]
+        "2HDC": ["N3 70c"],
+        "N9DF": ["F90M"]
     ]
 
     static func displayName(forAdvertisedName name: String?) -> String? {
@@ -48,7 +50,7 @@ enum VehicleModelCatalog {
     }
 
     /// Same candidate rule as the Android app, plus a manual override in the
-    /// UI because some models (e.g. F90M) are missing from the table.
+    /// UI because some models may be missing from the table.
     static func isVehicleCandidate(advertisedName: String?) -> Bool {
         guard let advertisedName, !advertisedName.isEmpty else { return false }
         if advertisedName.hasPrefix("NBNavi") { return false }
